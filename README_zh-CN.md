@@ -126,7 +126,7 @@ https://github.com/user-attachments/assets/ecbaaa2d-ac74-427e-93cc-aa27262e8ebf
 
 #### 🛠️ 安装
 
-<p align="justify">运行环境要求：Linux、Python 3.11.13、CUDA 12.6 工具包和 PyTorch 2.13.0。安装过程默认包含 FlashAttention-3。</p>
+<p align="justify">运行环境要求：Linux、Python 3.11–3.12（推荐 3.11.13）、支持 CUDA 13.2+（含 CUDA 13.3）的 NVIDIA 驱动和 PyTorch 2.13.0（<code>cu132</code> 预编译包）。默认使用 PyTorch 原生 SDPA 注意力后端，无需编译自定义 CUDA 扩展，支持 Turing（<code>sm_75</code>）至 Blackwell 架构 GPU；FlashAttention-3（<code>--extra fa3</code>，Hopper/Ampere）与 FlashAttention-4（<code>--extra fa4</code>，Hopper/Blackwell 数据中心卡）作为可选扩展提供。</p>
 
 ```bash
 git clone https://github.com/OpenSenseNova/SenseNova-Realita.git
@@ -159,17 +159,23 @@ uv self update
 <p align="justify">在仓库根目录执行以下命令：</p>
 
 ```bash
-# 将扩展构建所用的 CUDA 路径指向本节点安装的 CUDA 12.6 工具包。
-export CUDA_HOME="/actual/path/to/cuda-12.6"
-export PATH="$CUDA_HOME/bin:$PATH"
-export LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
-
 uv python install 3.11.13
 uv sync
 source .venv/bin/activate
 ```
 
-<p align="justify"><code>uv sync</code> 会安装适用于 CUDA 12.6 的 PyTorch 包，并使用锁定版本的 Hopper 源码构建 FlashAttention-3。执行后续步骤时，请保持虚拟环境已激活；打开新的 shell 后，需要重新激活虚拟环境。</p>
+<p align="justify"><code>uv sync</code> 会安装适用于 CUDA 13.2 的 PyTorch 包（<code>torch==2.13.0+cu132</code>、<code>torchvision==0.28.0+cu132</code>、<code>torchaudio==2.11.1+cu132</code>），可直接运行在 CUDA 13.2/13.3 环境。若使用 Hopper 或数据中心 Blackwell GPU，可按需安装 FlashAttention 可选扩展：</p>
+
+```bash
+# 可选：FlashAttention-3（Hopper/Ampere，使用本机 CUDA 13.x 工具包构建）
+export CUDA_HOME="/usr/local/cuda"
+export PATH="$CUDA_HOME/bin:$PATH"
+export LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
+uv sync --extra fa3
+
+# 可选：FlashAttention-4 CuTeDSL（Hopper / Blackwell B200/GB200）
+uv sync --extra fa4
+```
 
 <details>
 <summary>验证环境</summary>
@@ -177,17 +183,20 @@ source .venv/bin/activate
 <p align="justify">在仓库根目录运行以下命令，检查所需依赖能否正常加载。</p>
 
 ```bash
+# 检查 PyTorch CUDA 13 运行时与 GPU 状态。
+python -c 'import torch; print("torch:", torch.__version__, "cuda:", torch.version.cuda, "available:", torch.cuda.is_available())'
+
 # 检查提示词编码器使用的 Transformers API。
 python -c 'import transformers; from transformers import Qwen2TokenizerFast, Qwen3VLForConditionalGeneration, Qwen3VLProcessor; print("transformers:", transformers.__version__); print("Transformers API: OK")'
 
 # 检查 Diffusers 提供的 MiniMax-H3 类。
 python -c 'import diffusers; from diffusers import AutoencoderKLMiniMaxH3, AutoencoderKLMiniMaxH3Audio, MiniMaxH3Transformer3DModel; print("diffusers:", diffusers.__version__); print("MiniMax-H3 Diffusers API: OK")'
 
-# 检查 FlashAttention-3 及其编译后的 CUDA 扩展能否加载。
-python -c 'import flash_attn_interface; print("FlashAttention-3 import: OK")'
+# 检查当前 GPU 自动选择的注意力后端。
+python -c 'from sensenova_realita.models.transformer import resolve_attention_backend; print("Attention backend:", resolve_attention_backend("auto"))'
 ```
 
-<p align="justify">以上三个命令均应成功执行。这些命令仅检查模块能否导入，不检查多 GPU 通信、可用显存或完整推理流程。</p>
+<p align="justify">以上命令均应成功执行。这些命令仅检查模块能否导入，不检查多 GPU 通信、可用显存或完整推理流程。</p>
 
 </details>
 

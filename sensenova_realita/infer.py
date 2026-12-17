@@ -6,14 +6,13 @@ import re
 from pathlib import Path
 
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 from diffusers.utils.export_utils import encode_video
 
 from sensenova_realita.config import InferenceConfig
 from sensenova_realita.data import build_batch, load_manifests
 from sensenova_realita.distributed.broadcast import broadcast_batch
-from sensenova_realita.distributed.runtime import initialize
+from sensenova_realita.distributed.runtime import barrier, initialize
 from sensenova_realita.packing import FPS
 from sensenova_realita.pipeline import SenseNovaRealitaPipeline
 from sensenova_realita.scheduler import RenoiseScheduler
@@ -91,7 +90,7 @@ def run(config: InferenceConfig) -> None:
     if runtime.is_main:
         output_dir.mkdir(parents=True, exist_ok=True)
         LOGGER.info("loaded %d sample(s)", len(items))
-    dist.barrier(group=runtime.group)
+    barrier()
 
     pipeline = SenseNovaRealitaPipeline.from_pretrained(
         config.model.repo_path, config=config
@@ -134,7 +133,7 @@ def run(config: InferenceConfig) -> None:
             LOGGER.info("saved %s", video_path)
             del video, audio
         del result
-        dist.barrier(group=runtime.group)
+        barrier()
         torch.cuda.empty_cache()
 
 

@@ -122,7 +122,7 @@ The figure shows how SenseNova-Realita generates video and audio one chunk at a 
 
 #### 🛠️ Installation
 
-<p align="justify">The runtime requires Linux, Python 3.11.13, the CUDA 12.6 toolkit, and PyTorch 2.13.0. FlashAttention-3 is installed by default.</p>
+<p align="justify">The runtime requires Linux, Python 3.11–3.12 (3.11.13 recommended), an NVIDIA driver supporting CUDA 13.2+ (including CUDA 13.3), and PyTorch 2.13.0 (<code>cu132</code> wheels). PyTorch's native SDPA backend is enabled by default with no custom CUDA compilation, supporting Turing (<code>sm_75</code>) through Blackwell GPUs. FlashAttention-3 (<code>--extra fa3</code>, Hopper/Ampere) and FlashAttention-4 (<code>--extra fa4</code>, Hopper/Blackwell datacenter) are available as optional extras.</p>
 
 ```bash
 git clone https://github.com/OpenSenseNova/SenseNova-Realita.git
@@ -155,17 +155,25 @@ uv self update
 <p align="justify">Run the following commands from the repository root:</p>
 
 ```bash
-# Point extension builds at the CUDA 12.6 toolkit installed on this node.
-export CUDA_HOME="/actual/path/to/cuda-12.6"
-export PATH="$CUDA_HOME/bin:$PATH"
-export LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
-
 uv python install 3.11.13
 uv sync
 source .venv/bin/activate
 ```
 
-<p align="justify"><code>uv sync</code> installs the CUDA 12.6 PyTorch packages and builds FlashAttention-3 from the pinned Hopper source revision. Keep the virtual environment active for the remaining steps, and reactivate it if you open a new shell.</p>
+<p align="justify"><code>uv sync</code> installs the CUDA 13.2 PyTorch packages (<code>torch==2.13.0+cu132</code>, <code>torchvision==0.28.0+cu132</code>, <code>torchaudio==2.11.1+cu132</code>), which run natively on CUDA 13.2 and CUDA 13.3 systems without compiling custom CUDA extensions.</p>
+
+<p align="justify">If you are running on Hopper GPUs (H100/H200/H800) and want FlashAttention-3 built against your local CUDA 13 toolkit, or on Hopper/Blackwell datacenter GPUs with FlashAttention-4:</p>
+
+```bash
+# Optional: FlashAttention-3 (Hopper/Ampere, builds against local CUDA 13.x toolkit)
+export CUDA_HOME="/usr/local/cuda"
+export PATH="$CUDA_HOME/bin:$PATH"
+export LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
+uv sync --extra fa3
+
+# Optional: FlashAttention-4 CuTeDSL (Hopper / datacenter Blackwell B200/GB200)
+uv sync --extra fa4
+```
 
 <details>
 <summary>Verify the Environment</summary>
@@ -173,17 +181,20 @@ source .venv/bin/activate
 <p align="justify">Run the checks below from the repository root to verify the runtime dependencies.</p>
 
 ```bash
+# Check PyTorch CUDA 13 runtime and visible GPUs.
+python -c 'import torch; print("torch:", torch.__version__, "cuda:", torch.version.cuda, "available:", torch.cuda.is_available())'
+
 # Check the Transformers APIs used by the prompt encoder.
 python -c 'import transformers; from transformers import Qwen2TokenizerFast, Qwen3VLForConditionalGeneration, Qwen3VLProcessor; print("transformers:", transformers.__version__); print("Transformers API: OK")'
 
 # Check the MiniMax-H3 classes supplied by Diffusers.
 python -c 'import diffusers; from diffusers import AutoencoderKLMiniMaxH3, AutoencoderKLMiniMaxH3Audio, MiniMaxH3Transformer3DModel; print("diffusers:", diffusers.__version__); print("MiniMax-H3 Diffusers API: OK")'
 
-# Check that FlashAttention-3 and its compiled CUDA extension can load.
-python -c 'import flash_attn_interface; print("FlashAttention-3 import: OK")'
+# Check which attention backend auto-selects on this GPU.
+python -c 'from sensenova_realita.models.transformer import resolve_attention_backend; print("Attention backend:", resolve_attention_backend("auto"))'
 ```
 
-<p align="justify">All three commands must exit successfully. These are import checks; they do not validate multi-GPU communication, available memory, or a complete inference run.</p>
+<p align="justify">All commands must exit successfully. These are import and capability checks; they do not validate multi-GPU communication, available memory, or a complete inference run.</p>
 
 </details>
 
@@ -265,15 +276,23 @@ hf download sensenova/SenseNova-Realita-V1.0 \
 
 #### ▶️ Inference
 
-<p align="justify">The supplied inference configuration uses four NVIDIA Hopper GPUs on a single node, with four-way sequence parallelism (SP4) and FlashAttention-3. Run it from the repository root:</p>
+<p align="justify">For multi-GPU inference (four GPUs with four-way sequence parallelism, SP4), run from the repository root:</p>
 
 ```bash
 torchrun --standalone --nproc_per_node=4 \
   -m sensenova_realita.infer --config configs/inference.yaml
 ```
+
+<p align="justify">For single-GPU inference on CUDA 13 (including 24 GB Turing/Ampere/Ada/Blackwell GPUs using <code>fp16</code>, PyTorch SDPA, and sequential CPU offloading), select the target GPU with <code>CUDA_VISIBLE_DEVICES</code> and run without <code>torchrun</code>:</p>
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python -m sensenova_realita.infer \
+  --config configs/inference_cuda13_single_gpu.yaml
+```
+
 <p align="justify">Each sample produces one <code>.mp4</code> file containing the generated video and audio in <code>output_dir</code>.</p>
 
-> **Tip.** In [`configs/inference.yaml`](configs/inference.yaml), `input.manifests` selects the input manifests and `output_dir` sets where videos are saved (`results/` by default). For a quick smoke test, copy one entry from [`examples/examples.json`](examples/examples.json) into a JSON array in `examples/smoke_test.json`, then set `input.manifests` to `["examples/smoke_test.json"]` and rerun the command above.
+> **Tip.** In [`configs/inference.yaml`](configs/inference.yaml) (or [`configs/inference_cuda13_single_gpu.yaml`](configs/inference_cuda13_single_gpu.yaml)), `input.manifests` selects the input manifests and `output_dir` sets where videos are saved (`results/` by default). For a quick smoke test, copy one entry from [`examples/examples.json`](examples/examples.json) into a JSON array in `examples/smoke_test.json`, then set `input.manifests` to `["examples/smoke_test.json"]` and rerun the command above.
 
 ### ⚡ Inference with LightX2V
 

@@ -14,7 +14,8 @@ class StrictModel(BaseModel):
 class ModelConfig(StrictModel):
     repo_path: str | Path
     revision: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{40}$")
-    dtype: Literal["bf16"] = "bf16"
+    dtype: Literal["bf16", "fp16"] = "bf16"
+    offload: Literal["none", "model", "sequential"] = "none"
 
 
 class InputConfig(StrictModel):
@@ -31,6 +32,7 @@ class InputConfig(StrictModel):
 
 
 class AttentionConfig(StrictModel):
+    backend: Literal["auto", "fa3", "fa4", "sdpa"] = "auto"
     chunk_size: Literal[5] = 5
     sink_chunk_num: Literal[1] = 1
     latest_chunk_num: Literal[2] = 2

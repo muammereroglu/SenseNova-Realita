@@ -1,0 +1,30 @@
+model:
+  repo_path: ./checkpoints/SenseNova-Realita-V1.0
+  dtype: fp16
+  offload: sequential
+
+input:
+  manifests:
+    - examples/examples.json
+  audio_sample_rate: 32000
+  reference_resize_mode: match
+output_dir: results/
+
+log_level: INFO
+sp_size: 1
+num_inference_steps: 4
+seed: 42
+video_flow_shift: 5.0
+audio_flow_shift: 3.0
+
+attention:
+  backend: sdpa
+  chunk_size: 5
+  sink_chunk_num: 1
+  latest_chunk_num: 2
+  audio_latest_chunk_num: 7
+  media_rope_max_chunk_offset: 7
+  sink_text_condition: true
+  sink_ref_condition: true
+  motion_prompt_origin: 20480
+  media_origin: 30000

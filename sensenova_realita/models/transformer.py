@@ -28,6 +28,119 @@ except (ImportError, OSError, RuntimeError) as error:
 else:
     _FA3_IMPORT_ERROR = None
 
+try:
+    from flash_attn import cute as FA4
+except (ImportError, OSError, RuntimeError) as error:
+    FA4 = None
+    _FA4_IMPORT_ERROR = error
+else:
+    _FA4_IMPORT_ERROR = None
+
+AttentionBackend = Literal["auto", "fa3", "fa4", "sdpa"]
+ResolvedAttentionBackend = Literal["fa3", "fa4", "sdpa"]
+
+
+def _cuda_capability(device: torch.device | None = None) -> tuple[int, int] | None:
+    if device is not None and device.type != "cuda":
+        return None
+    if not torch.cuda.is_available():
+        return None
+    return torch.cuda.get_device_capability(device)
+
+
+def resolve_attention_backend(
+    requested: AttentionBackend = "auto",
+    device: torch.device | None = None,
+) -> ResolvedAttentionBackend:
+    """Resolve the attention backend for the active CUDA architecture."""
+    capability = _cuda_capability(device)
+    major = capability[0] if capability is not None else None
+
+    if requested == "sdpa":
+        return "sdpa"
+    if requested == "fa3":
+        if FA3 is None:
+            raise ImportError(
+                "FlashAttention-3 (`flash_attn_interface`) is not installed. "
+                "Install the `fa3` extra (`uv sync --extra fa3`) or set "
+                "`attention.backend: sdpa`."
+            ) from _FA3_IMPORT_ERROR
+        if major is not None and major not in (8, 9):
+            raise RuntimeError(
+                f"FlashAttention-3 does not support CUDA compute capability "
+                f"sm_{capability[0]}{capability[1]}; use `attention.backend: sdpa` "
+                "(or `fa4` on datacenter Blackwell sm_100)."
+            )
+        return "fa3"
+    if requested == "fa4":
+        if FA4 is None:
+            raise ImportError(
+                "FlashAttention-4 (`flash_attn.cute`) is not installed. "
+                "Install the `fa4` extra (`uv sync --extra fa4`) or set "
+                "`attention.backend: sdpa`."
+            ) from _FA4_IMPORT_ERROR
+        if major is not None and major not in (9, 10):
+            raise RuntimeError(
+                f"FlashAttention-4 does not support CUDA compute capability "
+                f"sm_{capability[0]}{capability[1]}; use `attention.backend: sdpa`."
+            )
+        return "fa4"
+    if requested != "auto":
+        raise ValueError(f"unsupported attention backend: {requested!r}")
+
+    if major == 9:
+        if FA3 is not None:
+            return "fa3"
+        if FA4 is not None:
+            return "fa4"
+        return "sdpa"
+    if major == 10:
+        if FA4 is not None:
+            return "fa4"
+        return "sdpa"
+    if major == 8 and FA3 is not None:
+        return "fa3"
+    return "sdpa"
+
+
+def _run_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    backend: ResolvedAttentionBackend,
+) -> torch.Tensor:
+    capability = _cuda_capability(query.device)
+    major = capability[0] if capability is not None else None
+
+    if backend == "fa3":
+        if query.dtype == torch.float32:
+            target = torch.bfloat16 if major is None or major >= 8 else torch.float16
+            query, key, value = (tensor.to(target) for tensor in (query, key, value))
+        return FA3.flash_attn_func(query, key, value)  # type: ignore[union-attr]
+
+    if backend == "fa4":
+        if query.dtype == torch.float32:
+            query, key, value = (
+                tensor.to(torch.bfloat16) for tensor in (query, key, value)
+            )
+        result = FA4.flash_attn_func(query, key, value)  # type: ignore[union-attr]
+        return result[0] if isinstance(result, tuple) else result
+
+    # On Turing (sm_75) and earlier, PyTorch's memory-efficient SDPA backend
+    # supports fp16/fp32 (with fp16 Tensor Cores) but falls back to O(N^2) math
+    # attention for bf16. Cast bf16 to fp16 during attention on sm_<80.
+    if major is not None and major < 8 and query.dtype == torch.bfloat16:
+        query, key, value = (tensor.to(torch.float16) for tensor in (query, key, value))
+    return (
+        F.scaled_dot_product_attention(
+            query.transpose(1, 2),
+            key.transpose(1, 2),
+            value.transpose(1, 2),
+        )
+        .transpose(1, 2)
+        .contiguous()
+    )
+
 
 @dataclass(frozen=True)
 class StreamingAttentionLayout:
@@ -50,9 +163,24 @@ def _apply_rotary_emb(
 
 
 class StreamingAttentionProcessor:
-    def __init__(self, *, sequence_parallel: bool = False, block_index=None):
+    def __init__(
+        self,
+        *,
+        sequence_parallel: bool = False,
+        block_index=None,
+        backend: AttentionBackend = "auto",
+    ):
         self.sequence_parallel = sequence_parallel
         self.block_index = block_index
+        self.backend: AttentionBackend = backend
+        self._resolved_backend: ResolvedAttentionBackend | None = None
+
+    def set_backend(
+        self, backend: AttentionBackend, device: torch.device | None = None
+    ) -> ResolvedAttentionBackend:
+        self.backend = backend
+        self._resolved_backend = resolve_attention_backend(backend, device=device)
+        return self._resolved_backend
 
     def __call__(
         self,
@@ -105,11 +233,11 @@ class StreamingAttentionProcessor:
             key = _apply_rotary_emb(key, *rotary_emb)
 
         output_dtype = query.dtype
-        if output_dtype == torch.float32:
-            query, key, value = (
-                tensor.to(torch.bfloat16) for tensor in (query, key, value)
-            )
-        output = FA3.flash_attn_func(query, key, value)  # type: ignore[union-attr]
+        backend = self._resolved_backend
+        if backend is None:
+            backend = resolve_attention_backend(self.backend, device=query.device)
+            self._resolved_backend = backend
+        output = _run_attention(query, key, value, backend)
         if padding:
             output = F.pad(output, (0, 0, 0, 0, 0, padding))
         if use_sp:
@@ -122,10 +250,6 @@ class CausalTransformer(DiffusersMiniMaxH3Transformer):
     # Diffusers reads the constructor signature to select config.json fields.
     @wraps(DiffusersMiniMaxH3Transformer.__init__)
     def __init__(self, *args, **kwargs) -> None:
-        if FA3 is None:
-            raise ImportError(
-                "MiniMax-H3 requires Hopper FlashAttention-3 (`flash_attn_interface`)"
-            ) from _FA3_IMPORT_ERROR
         super().__init__(*args, **kwargs)
         refiners = [block.attn for block in self.token_refiner.refiner_blocks]
         blocks = [block.attn for block in self.transformer_blocks]
@@ -137,6 +261,17 @@ class CausalTransformer(DiffusersMiniMaxH3Transformer):
             attention.set_processor(
                 StreamingAttentionProcessor(sequence_parallel=True, block_index=index)
             )
+
+    def set_attention_backend(
+        self,
+        backend: AttentionBackend,
+        device: torch.device | None = None,
+    ) -> ResolvedAttentionBackend:
+        resolved = resolve_attention_backend(backend, device=device)
+        for processor in self.attn_processors.values():
+            if isinstance(processor, StreamingAttentionProcessor):
+                processor.set_backend(resolved, device=device)
+        return resolved
 
     def get_fsdp_wrap_module_list(self):
         return list(self.token_refiner.refiner_blocks) + list(self.transformer_blocks)

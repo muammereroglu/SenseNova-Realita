@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import contextlib
 import gc
+import logging
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch.distributed as dist
+import torch.nn as nn
 import torch.nn.functional as F
 from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
 from huggingface_hub import hf_hub_download
@@ -46,9 +50,51 @@ from sensenova_realita.streaming import (
     prompt_key,
 )
 
+LOGGER = logging.getLogger(__name__)
+
 REFERENCE_NOISE_AUGMENTATION = 0.999
 VIDEO_LATENT_CHANNELS = 24
 AUDIO_LATENT_CHANNELS = 32
+_DTYPE_MAP: dict[str, torch.dtype] = {
+    "bf16": torch.bfloat16,
+    "fp16": torch.float16,
+}
+
+
+def _attach_block_cpu_offload(
+    blocks: tuple[nn.Module, ...], device: torch.device
+) -> None:
+    """Stream heavy transformer blocks one at a time between CPU RAM and GPU."""
+
+    def move_to_device(module: nn.Module, _inputs: tuple) -> None:
+        module.to(device, non_blocking=True)
+
+    def move_to_cpu(module: nn.Module, _inputs: tuple, _output: object) -> None:
+        module.to("cpu", non_blocking=True)
+
+    for block in blocks:
+        block.to("cpu")
+        block.register_forward_pre_hook(move_to_device)
+        block.register_forward_hook(move_to_cpu)
+
+
+def _move_non_offloaded(
+    module: nn.Module,
+    offloaded_blocks: tuple[nn.Module, ...],
+    device: torch.device | str,
+) -> None:
+    """Move only parameters and buffers outside the sequentially offloaded blocks."""
+    target = torch.device(device)
+    excluded = {id(sub) for block in offloaded_blocks for sub in block.modules()}
+    for sub in module.modules():
+        if id(sub) in excluded:
+            continue
+        for param in sub.parameters(recurse=False):
+            if param.device != target:
+                param.data = param.data.to(device=target)
+        for name, buf in sub.named_buffers(recurse=False):
+            if buf is not None and buf.device != target:
+                sub._buffers[name] = buf.to(device=target)
 
 
 def _main_revision(repo_id: str) -> str:
@@ -134,7 +180,26 @@ class SenseNovaRealitaPipeline:
             raise RuntimeError("distributed runtime must be initialized first")
         self.config = config
         self.device = RUNTIME.device
-        self.dtype = torch.bfloat16
+        self.dtype = _DTYPE_MAP[config.model.dtype]
+        self.offload = config.model.offload
+        if self.offload != "none" and RUNTIME.world_size > 1:
+            raise ValueError(
+                "model.offload is only supported for single-GPU (sp_size=1) inference"
+            )
+        if (
+            self.device.type == "cuda"
+            and torch.cuda.is_available()
+            and self.dtype == torch.bfloat16
+        ):
+            major, minor = torch.cuda.get_device_capability(self.device)
+            if major < 8 and RUNTIME.is_main:
+                LOGGER.warning(
+                    "GPU compute capability sm_%d%d lacks native BF16 Tensor Cores; "
+                    "consider setting model.dtype: fp16 for faster Turing inference.",
+                    major,
+                    minor,
+                )
+
         source, revision = _model_source(
             config.model.repo_path if repo_path is None else repo_path,
             config.model.revision,
@@ -151,10 +216,23 @@ class SenseNovaRealitaPipeline:
         self.prompt_encoder = PromptEncoder(
             source, self.dtype, self.device, revision=revision
         )
-        self.prompt_encoder.encoder = shard_module(
-            self.prompt_encoder.encoder, dtype=self.dtype
+        self._prompt_offload_blocks: tuple[nn.Module, ...] = ()
+        if self.offload == "none":
+            self.prompt_encoder.encoder = shard_module(
+                self.prompt_encoder.encoder, dtype=self.dtype
+            )
+        elif self.offload == "sequential":
+            self._prompt_offload_blocks = tuple(
+                self.prompt_encoder.encoder.get_fsdp_wrap_module_list()
+            )
+            _attach_block_cpu_offload(self._prompt_offload_blocks, self.device)
+
+        self.vae = VAEHandler(
+            source,
+            self.device,
+            revision=revision,
+            move_to_device=self.offload == "none",
         )
-        self.vae = VAEHandler(source, self.device, revision=revision)
 
         transformer, loading_info = CausalTransformer.from_pretrained(
             source,
@@ -171,11 +249,69 @@ class SenseNovaRealitaPipeline:
                 f"Realita transformer weights do not match: {loading_info}"
             )
         transformer.requires_grad_(False).eval()
-        self.transformer = shard_module(
-            transformer, dtype=self.dtype, reduce_dtype=torch.float32
+        self.attention_backend = transformer.set_attention_backend(
+            config.attention.backend, device=self.device
         )
+        self._transformer_offload_blocks: tuple[nn.Module, ...] = ()
+        if self.offload == "none":
+            self.transformer = shard_module(
+                transformer, dtype=self.dtype, reduce_dtype=torch.float32
+            )
+        else:
+            if self.offload == "sequential":
+                self._transformer_offload_blocks = tuple(
+                    transformer.get_fsdp_wrap_module_list()
+                )
+                _attach_block_cpu_offload(self._transformer_offload_blocks, self.device)
+            self.transformer = transformer
+
+        if RUNTIME.is_main:
+            LOGGER.info(
+                "pipeline ready: dtype=%s attention=%s offload=%s sp_size=%d",
+                config.model.dtype,
+                self.attention_backend,
+                self.offload,
+                RUNTIME.sp_size,
+            )
         gc.collect()
-        torch.cuda.empty_cache()
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    def _empty_cuda_cache(self) -> None:
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    @contextlib.contextmanager
+    def _activate_module(
+        self, module: nn.Module, offloaded_blocks: tuple[nn.Module, ...]
+    ) -> Iterator[None]:
+        if self.offload == "none":
+            yield
+            return
+        if self.offload == "model":
+            module.to(self.device)
+        else:
+            _move_non_offloaded(module, offloaded_blocks, self.device)
+        try:
+            yield
+        finally:
+            if self.offload == "model":
+                module.to("cpu")
+            else:
+                _move_non_offloaded(module, offloaded_blocks, "cpu")
+            self._empty_cuda_cache()
+
+    @contextlib.contextmanager
+    def _activate_vae_component(self, component: nn.Module) -> Iterator[None]:
+        if self.offload == "none":
+            yield
+            return
+        component.to(self.device)
+        try:
+            yield
+        finally:
+            component.to("cpu")
+            self._empty_cuda_cache()
 
     @staticmethod
     def _reference_images(batch: dict) -> list[Image.Image]:
@@ -296,18 +432,24 @@ class SenseNovaRealitaPipeline:
         task = H3Task(tasks[0])
 
         images = self._reference_images(batch)
-        global_block = self.prompt_encoder.encode_reference_prompt(
-            prompts[0], images, int(task == H3Task.refa2va)
-        )
-        motion_blocks = [self.prompt_encoder.encode_text(text) for text in motions]
+        with self._activate_module(
+            self.prompt_encoder.encoder, self._prompt_offload_blocks
+        ):
+            global_block = self.prompt_encoder.encode_reference_prompt(
+                prompts[0], images, int(task == H3Task.refa2va)
+            )
+            motion_blocks = [self.prompt_encoder.encode_text(text) for text in motions]
         blocks = (global_block, *motion_blocks)
         prompt_embeds = torch.cat([block[0] for block in blocks], dim=1).to(self.dtype)
         tag_blocks = tuple(block[1].cpu() for block in blocks)
 
-        clean_reference, references = self._encode_reference_images(images)
-        reference_audio = (
-            self._encode_reference_audio(batch) if task == H3Task.refa2va else None
-        )
+        with self._activate_vae_component(self.vae.vae):
+            clean_reference, references = self._encode_reference_images(images)
+        if task == H3Task.refa2va:
+            with self._activate_vae_component(self.vae.audio_vae):
+                reference_audio = self._encode_reference_audio(batch)
+        else:
+            reference_audio = None
         geometry = torch.tensor(
             [
                 video_latent_num_frames(num_frames),
@@ -496,28 +638,14 @@ class SenseNovaRealitaPipeline:
         lengths = tuple(tags.numel() for tags in prepared.tag_blocks)
         blocks = torch.split(prepared.prompt_embeds, lengths, dim=1)
         empty_prompt = blocks[0][:, :0]
-        cache = KVCache(num_blocks=len(self.transformer.transformer_blocks), plan=plan)
+        cache = KVCache(
+            num_blocks=len(self.transformer.transformer_blocks),
+            plan=plan,
+            offload_to_cpu=self.offload == "sequential",
+        )
         generator = torch.Generator(self.device).manual_seed(seed)
         noise, condition_video = self._noise_state(prepared, generator)
         scheduler.set_timesteps(self.config.num_inference_steps, self.device)
-
-        self._prefill(
-            cache,
-            plan.global_layout(),
-            entry_key=GLOBAL_KEY,
-            prefix_keys=(),
-            prompt_embeds=blocks[0],
-        )
-        self._prefill(
-            cache,
-            plan.reference_layout(),
-            entry_key=REFERENCE_KEY,
-            prefix_keys=(GLOBAL_KEY,),
-            prompt_embeds=empty_prompt,
-            video=condition_video,
-            audio=prepared.reference_audio,
-        )
-        cache.finalize_condition()
 
         use_clean_audio = prepared.task == H3Task.refa2v
         if use_clean_audio != bool(prepared.target_audio.numel()):
@@ -530,111 +658,164 @@ class SenseNovaRealitaPipeline:
         total_audio = plan.num_audio_latents
         video_outputs = []
         audio_outputs = []
+        generated_chunks: list[tuple[torch.Tensor, torch.Tensor]] = []
         active_segment = None
+        defer_decode = self.offload != "none"
+
+        output_decoders = None
+        if RUNTIME.is_main:
+            output_decoders = (
+                self.vae.create_video_decoder(prepared.geometry, prepared.num_frames),
+                self.vae.create_audio_decoder(total_audio),
+            )
 
         try:
-            output_decoders = None
-            if RUNTIME.is_main:
-                output_decoders = (
-                    self.vae.create_video_decoder(
-                        prepared.geometry, prepared.num_frames
-                    ),
-                    self.vae.create_audio_decoder(total_audio),
-                )
-            for chunk_index in tqdm(
-                range(plan.num_chunks), disable=not RUNTIME.is_main, desc="generating"
+            with self._activate_module(
+                self.transformer, self._transformer_offload_blocks
             ):
-                segment = plan.segment_index(chunk_index)
-                if segment != active_segment:
-                    self._prefill(
-                        cache,
-                        plan.prompt_layout(segment),
-                        entry_key=prompt_key(segment),
-                        prefix_keys=plan.fixed_keys(),
-                        prompt_embeds=blocks[segment + 1],
-                    )
-                    active_segment = segment
+                self._prefill(
+                    cache,
+                    plan.global_layout(),
+                    entry_key=GLOBAL_KEY,
+                    prefix_keys=(),
+                    prompt_embeds=blocks[0],
+                )
+                self._prefill(
+                    cache,
+                    plan.reference_layout(),
+                    entry_key=REFERENCE_KEY,
+                    prefix_keys=(GLOBAL_KEY,),
+                    prompt_embeds=empty_prompt,
+                    video=condition_video,
+                    audio=prepared.reference_audio,
+                )
+                cache.finalize_condition()
 
-                video_slice, audio_slice = plan.chunk_slices(chunk_index)
-                video_state = noise.video[:, video_slice].to(self.device)
-                if audio_encoder is None:
-                    left = noise.audio[:, audio_slice]
-                    right_slice = slice(
-                        total_audio + audio_slice.start,
-                        total_audio + audio_slice.stop,
-                    )
-                    right = noise.audio[:, right_slice]
-                    audio_state = torch.cat((left, right), dim=1).to(self.device)
-                else:
-                    audio_state = audio_encoder.encode_until(audio_slice.stop)
-                state = H3State(video_state, audio_state)
+                for chunk_index in tqdm(
+                    range(plan.num_chunks),
+                    disable=not RUNTIME.is_main,
+                    desc="generating",
+                ):
+                    segment = plan.segment_index(chunk_index)
+                    if segment != active_segment:
+                        self._prefill(
+                            cache,
+                            plan.prompt_layout(segment),
+                            entry_key=prompt_key(segment),
+                            prefix_keys=plan.fixed_keys(),
+                            prompt_embeds=blocks[segment + 1],
+                        )
+                        active_segment = segment
 
-                for step_index in range(self.config.num_inference_steps):
-                    sigma = scheduler.sigma_at(step_index, 1)
-                    next_sigma = scheduler.sigma_at(step_index + 1, 1)
-                    if use_clean_audio:
-                        zero = torch.zeros_like(sigma.audio)
-                        sigma = H3Sigma(sigma.video, zero)
-                        next_sigma = H3Sigma(next_sigma.video, zero)
-                    prediction = self._forward_chunk(
+                    video_slice, audio_slice = plan.chunk_slices(chunk_index)
+                    video_state = noise.video[:, video_slice].to(self.device)
+                    if audio_encoder is None:
+                        left = noise.audio[:, audio_slice]
+                        right_slice = slice(
+                            total_audio + audio_slice.start,
+                            total_audio + audio_slice.stop,
+                        )
+                        right = noise.audio[:, right_slice]
+                        audio_state = torch.cat((left, right), dim=1).to(self.device)
+                    else:
+                        with self._activate_vae_component(self.vae.audio_vae):
+                            audio_state = audio_encoder.encode_until(audio_slice.stop)
+                    state = H3State(video_state, audio_state)
+
+                    for step_index in range(self.config.num_inference_steps):
+                        sigma = scheduler.sigma_at(step_index, 1)
+                        next_sigma = scheduler.sigma_at(step_index + 1, 1)
+                        if use_clean_audio:
+                            zero = torch.zeros_like(sigma.audio)
+                            sigma = H3Sigma(sigma.video, zero)
+                            next_sigma = H3Sigma(next_sigma.video, zero)
+                        prediction = self._forward_chunk(
+                            cache,
+                            plan,
+                            state,
+                            sigma,
+                            chunk_index,
+                            clean=False,
+                            empty_prompt=empty_prompt,
+                        )
+                        step_noise = H3State(
+                            torch.randn(
+                                state.video.shape,
+                                generator=generator,
+                                device=self.device,
+                            ),
+                            torch.randn(
+                                state.audio.shape,
+                                generator=generator,
+                                device=self.device,
+                            ),
+                        )
+                        state = scheduler.step(
+                            state, prediction, sigma, next_sigma, step_noise
+                        )
+                        if use_clean_audio:
+                            state = H3State(state.video, audio_state)
+
+                    clean_sigma = H3Sigma(
+                        torch.zeros(1, device=self.device),
+                        torch.zeros(1, device=self.device),
+                    )
+                    self._forward_chunk(
                         cache,
                         plan,
                         state,
-                        sigma,
+                        clean_sigma,
                         chunk_index,
-                        clean=False,
+                        clean=True,
                         empty_prompt=empty_prompt,
                     )
-                    step_noise = H3State(
-                        torch.randn(
-                            state.video.shape,
-                            generator=generator,
-                            device=self.device,
-                        ),
-                        torch.randn(
-                            state.audio.shape,
-                            generator=generator,
-                            device=self.device,
-                        ),
-                    )
-                    state = scheduler.step(
-                        state, prediction, sigma, next_sigma, step_noise
-                    )
-                    if use_clean_audio:
-                        state = H3State(state.video, audio_state)
+                    cache.finish_chunk(chunk_index)
+                    if output_decoders is not None:
+                        if defer_decode:
+                            generated_chunks.append(
+                                (
+                                    state.video.detach().cpu(),
+                                    state.audio.detach().cpu(),
+                                )
+                            )
+                        else:
+                            video_decoder, audio_decoder = output_decoders
+                            video_outputs.extend(
+                                frames.cpu()
+                                for frames in video_decoder.push(state.video)
+                            )
+                            audio_outputs.extend(
+                                audio.cpu()
+                                for _, audio in audio_decoder.push(state.audio)
+                            )
+        finally:
+            cache.clear()
+            self._empty_cuda_cache()
 
-                clean_sigma = H3Sigma(
-                    torch.zeros(1, device=self.device),
-                    torch.zeros(1, device=self.device),
-                )
-                self._forward_chunk(
-                    cache,
-                    plan,
-                    state,
-                    clean_sigma,
-                    chunk_index,
-                    clean=True,
-                    empty_prompt=empty_prompt,
-                )
-                cache.finish_chunk(chunk_index)
-                if output_decoders is not None:
-                    video_decoder, audio_decoder = output_decoders
+        if output_decoders is None:
+            return None
+        video_decoder, audio_decoder = output_decoders
+        if defer_decode:
+            with self._activate_vae_component(self.vae.vae):
+                for chunk_video, _ in generated_chunks:
                     video_outputs.extend(
-                        frames.cpu() for frames in video_decoder.push(state.video)
+                        frames.cpu()
+                        for frames in video_decoder.push(chunk_video.to(self.device))
                     )
+                video_outputs.append(video_decoder.finish().cpu())
+            with self._activate_vae_component(self.vae.audio_vae):
+                for _, chunk_audio in generated_chunks:
                     audio_outputs.extend(
-                        audio.cpu() for _, audio in audio_decoder.push(state.audio)
+                        audio.cpu()
+                        for _, audio in audio_decoder.push(chunk_audio.to(self.device))
                     )
-
-            if output_decoders is None:
-                return None
-            video_decoder, audio_decoder = output_decoders
+                _, audio_tail = audio_decoder.finish()
+                audio_outputs.append(audio_tail.cpu())
+        else:
             video_outputs.append(video_decoder.finish().cpu())
             _, audio_tail = audio_decoder.finish()
             audio_outputs.append(audio_tail.cpu())
-            return (
-                torch.cat(video_outputs, dim=2),
-                torch.cat(audio_outputs, dim=-1),
-            )
-        finally:
-            cache.clear()
+        return (
+            torch.cat(video_outputs, dim=2),
+            torch.cat(audio_outputs, dim=-1),
+        )

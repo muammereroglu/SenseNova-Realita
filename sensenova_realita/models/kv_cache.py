@@ -18,9 +18,16 @@ class KVCache:
     Run attention calls sequentially.
     """
 
-    def __init__(self, *, num_blocks: int, plan: "StreamingPlan") -> None:
+    def __init__(
+        self,
+        *,
+        num_blocks: int,
+        plan: "StreamingPlan",
+        offload_to_cpu: bool = False,
+    ) -> None:
         self.plan = plan
         self.num_blocks = num_blocks
+        self.offload_to_cpu = offload_to_cpu
         self._buffers: list[dict["CacheKey", tuple[torch.Tensor, torch.Tensor]]] = [
             {} for _ in range(num_blocks)
         ]
@@ -106,7 +113,13 @@ class KVCache:
         stable_key = self._independent_input(key)
         stable_value = self._independent_input(value)
         if self._persist:
-            block[self._entry_key] = (stable_key.detach(), stable_value.detach())
+            if self.offload_to_cpu:
+                block[self._entry_key] = (
+                    stable_key.detach().cpu(),
+                    stable_value.detach().cpu(),
+                )
+            else:
+                block[self._entry_key] = (stable_key.detach(), stable_value.detach())
         end = start + key.shape[1]
         if not self._prefix_keys:
             return key, value, start, end
@@ -160,7 +173,7 @@ class KVCache:
         offset = 0
         for tensor in tensors:
             end = offset + tensor.shape[1]
-            workspace[:, offset:end].copy_(tensor)
+            workspace[:, offset:end].copy_(tensor, non_blocking=True)
             offset = end
         return workspace, workspace[:, :length]
 

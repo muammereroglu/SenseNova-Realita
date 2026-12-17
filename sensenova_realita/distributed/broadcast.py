@@ -30,6 +30,18 @@ def broadcast_batch(batch: dict[str, Any] | None) -> dict[str, Any]:
     """Broadcast one rank-0 input batch without serializing tensor payloads."""
     if not RUNTIME.initialized:
         raise RuntimeError("distributed runtime is not initialized")
+    if RUNTIME.world_size == 1:
+        if batch is None:
+            raise ValueError("rank 0 must provide a batch")
+        tensors, tensor_lists, objects = _tensor_spec(batch)
+        result = dict(objects)
+        for key in tensors:
+            result[key] = batch[key].to(RUNTIME.device).contiguous()
+        for key in tensor_lists:
+            result[key] = [
+                tensor.to(RUNTIME.device).contiguous() for tensor in batch[key]
+            ]
+        return result
     if RUNTIME.is_main:
         if batch is None:
             raise ValueError("rank 0 must provide a batch")

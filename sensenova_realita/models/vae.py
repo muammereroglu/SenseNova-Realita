@@ -16,7 +16,12 @@ from sensenova_realita.packing import (
 
 class VAEHandler:
     def __init__(
-        self, repo_path: str, device: torch.device, *, revision: str | None = None
+        self,
+        repo_path: str,
+        device: torch.device,
+        *,
+        revision: str | None = None,
+        move_to_device: bool = True,
     ):
         self.vae = AutoencoderKLMiniMaxH3.from_pretrained(
             repo_path,
@@ -24,14 +29,17 @@ class VAEHandler:
             torch_dtype=torch.float32,
             revision=revision,
             local_files_only=HF_HUB_OFFLINE,
-        ).to(device)
+        )
         self.audio_vae = AutoencoderKLMiniMaxH3Audio.from_pretrained(
             repo_path,
             subfolder="audio_vae",
             torch_dtype=torch.float32,
             revision=revision,
             local_files_only=HF_HUB_OFFLINE,
-        ).to(device)
+        )
+        if move_to_device:
+            self.vae = self.vae.to(device)
+            self.audio_vae = self.audio_vae.to(device)
         if int(self.audio_vae.config.sampling_rate) != 32000:
             raise ValueError("MiniMax-H3 requires a 32 kHz audio VAE")
         self.vae.requires_grad_(False).eval()

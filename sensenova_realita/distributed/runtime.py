@@ -36,6 +36,28 @@ RUNTIME = DistributedRuntime()
 def initialize(sp_size: int) -> DistributedRuntime:
     if not torch.cuda.is_available():
         raise RuntimeError("SenseNova-Realita inference requires CUDA")
+
+    distributed_env = "WORLD_SIZE" in os.environ and "RANK" in os.environ
+    if sp_size == 1 and not dist.is_initialized() and not distributed_env:
+        local_rank_raw = os.environ.get("LOCAL_RANK", "0")
+        try:
+            local_rank = int(local_rank_raw)
+        except ValueError as error:
+            raise RuntimeError(
+                f"invalid LOCAL_RANK value: {local_rank_raw!r}"
+            ) from error
+        device = torch.device("cuda", local_rank)
+        torch.cuda.set_device(device)
+        RUNTIME.initialized = True
+        RUNTIME.rank = 0
+        RUNTIME.world_size = 1
+        RUNTIME.sp_size = 1
+        RUNTIME.sp_rank = 0
+        RUNTIME.device = device
+        RUNTIME.mesh = None
+        RUNTIME.group = None
+        return RUNTIME
+
     if not dist.is_initialized():
         dist.init_process_group("nccl")
     rank = dist.get_rank()
@@ -63,14 +85,23 @@ def initialize(sp_size: int) -> DistributedRuntime:
     return RUNTIME
 
 
+def barrier() -> None:
+    if RUNTIME.world_size > 1 and dist.is_initialized():
+        dist.barrier(group=RUNTIME.group)
+
+
 def shard_module(
     model: nn.Module,
     *,
     dtype: torch.dtype,
     reduce_dtype: torch.dtype | None = None,
 ) -> nn.Module:
-    if RUNTIME.mesh is None:
+    if not RUNTIME.initialized:
         raise RuntimeError("distributed runtime is not initialized")
+    if RUNTIME.world_size == 1:
+        return model.to(device=RUNTIME.device, dtype=dtype)
+    if RUNTIME.mesh is None:
+        raise RuntimeError("distributed runtime mesh is not initialized")
     policy = MixedPrecisionPolicy(
         param_dtype=dtype,
         reduce_dtype=reduce_dtype,

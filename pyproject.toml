@@ -3,14 +3,13 @@ name = "SenseNova-Realita"
 version = "1.0.0"
 description = "SenseNova-Realita inference runtime built on MiniMax-H3"
 readme = "README.md"
-requires-python = "==3.11.13"
+requires-python = ">=3.11,<3.13"
 license = { text = "Apache-2.0" }
 dependencies = [
   "accelerate>=1.9,<2",
   "av>=16.0.0",
   "diffusers==0.40.0",
   "einops>=0.8.1,<1",
-  "flash-attn-3==3.0.0",
   "huggingface-hub>=1.23,<2",
   "ninja>=1.11.1.4",
   "numpy==1.26.4",
@@ -21,11 +20,19 @@ dependencies = [
   "safetensors>=0.5,<1",
   "setuptools>=78.1.1",
   "torch==2.13.0",
-  "torchaudio==2.11.0",
+  "torchaudio==2.11.1",
   "torchvision==0.28.0",
   "tqdm>=4.67,<5",
   "transformers>=5.14.1",
   "wheel>=0.45.1",
+]
+
+[project.optional-dependencies]
+fa3 = [
+  "flash-attn-3==3.0.1",
+]
+fa4 = [
+  "flash-attn-4[cu13]>=4.0.0b44",
 ]
 
 [project.scripts]
@@ -42,14 +49,14 @@ dev = [
 ]
 
 [tool.uv.sources]
-torch = [{ index = "pytorch-cu126" }]
-torchvision = [{ index = "pytorch-cu126" }]
-torchaudio = [{ index = "pytorch-cu126" }]
-flash-attn-3 = { git = "https://github.com/Dao-AILab/flash-attention.git", rev = "0251105a2fb19d2957484b7f023cd8c115286ced", subdirectory = "hopper" }
+torch = [{ index = "pytorch-cu132" }]
+torchvision = [{ index = "pytorch-cu132" }]
+torchaudio = [{ index = "pytorch-cu132" }]
+flash-attn-3 = { git = "https://github.com/Dao-AILab/flash-attention.git", rev = "cbc842d29549ea7175e8ace1f953dcb9fed41d97", subdirectory = "hopper" }
 
 [[tool.uv.index]]
-name = "pytorch-cu126"
-url = "https://download.pytorch.org/whl/cu126"
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
 explicit = true
 
 [tool.uv]
@@ -60,7 +67,7 @@ no-build-isolation-package = ["flash-attn-3"]
 
 [[tool.uv.dependency-metadata]]
 name = "flash-attn-3"
-version = "3.0.0"
+version = "3.0.1"
 requires-python = ">=3.10"
 requires-dist = ["torch", "einops", "packaging", "ninja"]
 
